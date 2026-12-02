@@ -6,6 +6,7 @@
  */
 
 #include "winload.h"
+#include <libernt/kdboot.h>
 
 #define OSL_STACK_SIZE    0x40000
 #define OSL_MAX_ENTRIES   16
@@ -228,6 +229,49 @@ OslGetOption(
 
 static
 BOOLEAN
+OslEditedOptionsAllowed(
+    _In_ PBM_ENTRY Entry,
+    _In_ PCSTR Edited)
+{
+    static const struct
+    {
+        PCSTR Name;
+        SIZE_T Size;
+    } Provisioning[] =
+    {
+        { OSL_DOWNLOAD_URL_OPTION, OSL_PATH_CHARS },
+        { OSL_DOWNLOAD_ADDRESS_OPTION, OSL_ADDRESS_CHARS },
+        { OSL_SYNC_URL_OPTION, OSL_PATH_CHARS },
+        { OSL_INSTALL_IMAGE_OPTION, OSL_PATH_CHARS },
+        { OSL_INSTALL_HASH_OPTION, OSL_HASH_CHARS }
+    };
+    static OSL_PARAMETERS StoredParameters;
+    CHAR Stored[OSL_OPTIONS_CHARS], EditedValue[OSL_PATH_CHARS], StoredValue[OSL_PATH_CHARS];
+    BM_ENTRY StoredEntry = *Entry;
+    BOOLEAN InEdited, InStored;
+    ULONG i;
+
+    StoredEntry.EditedOptions = NULL;
+    if (!OslGetParameters(&StoredEntry, &StoredParameters) ||
+        !OslNarrow(Stored, sizeof(Stored), StoredParameters.LoadOptions))
+    {
+        return FALSE;
+    }
+
+    for (i = 0; i < RTL_NUMBER_OF(Provisioning); i++)
+    {
+        ASSERT(Provisioning[i].Size <= sizeof(EditedValue));
+        InEdited = OslGetOption(Edited, Provisioning[i].Name, EditedValue, Provisioning[i].Size);
+        InStored = OslGetOption(Stored, Provisioning[i].Name, StoredValue, Provisioning[i].Size);
+        if (InEdited != InStored || (InEdited && strcmp(EditedValue, StoredValue) != 0))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+static
+BOOLEAN
 OslHasDebugPort(
     _In_ PCSTR Options,
     _In_ PCSTR Port)
@@ -281,27 +325,32 @@ OslDebugRequested(
 }
 
 static
-VOID
-OslLoadNetworkDebugger(
+BOOLEAN
+OslLoadDebugTransport(
     _Inout_ PLOADER_PARAMETER_BLOCK LoaderBlock,
     _In_ PDK_DEVICE Device,
-    _In_ PCSTR Directory)
+    _In_ PCSTR Directory,
+    _In_ BOOLEAN Network)
 {
+    PCSTR FileName = Network ? OSL_NETWORK_DEBUG_FILE : "kdserial.dll";
     PKLDR_DATA_TABLE_ENTRY Entry;
     ULONG i;
 
     if (!PeLoadModule(&LoaderBlock->LoadOrderListHead,
                       Device,
                       Directory,
-                      OSL_NETWORK_DEBUG_FILE,
+                      FileName,
                       OSL_DEBUG_MODULE,
                       LoaderSystemCode,
                       LDRP_DRIVER_DEPENDENT_DLL,
                       &Entry))
     {
-        FwPrint(L"%hs could not be loaded.\r\n", OSL_NETWORK_DEBUG_FILE);
-        return;
+        FwPrint(L"%hs could not be loaded.\r\n", FileName);
+        return FALSE;
     }
+
+    if (!Network)
+        return TRUE;
 
     for (i = 0; i < RTL_NUMBER_OF(OslNetworkDebugExtensions); i++)
     {
@@ -314,6 +363,7 @@ OslLoadNetworkDebugger(
                      LDRP_DRIVER_DEPENDENT_DLL,
                      &Entry);
     }
+    return TRUE;
 }
 
 static
@@ -364,6 +414,7 @@ OslMain(VOID)
     PLOADER_PARAMETER_BLOCK LoaderBlock;
     PKLDR_DATA_TABLE_ENTRY Kernel, Hal, Video;
     PBM_ENTRY Entry;
+    KD_BOOT_DEBUGGER Debugger;
     DK_DEVICE OsDevice;
     SIZE_T Length;
 
@@ -382,7 +433,34 @@ OslMain(VOID)
         return;
     }
 
+    if (Entry->EditedOptions && !OslEditedOptionsAllowed(Entry, Options))
+    {
+        OslTrace("OS loader: refused the edited boot options");
+        FwPrint(L"Edited boot options may not change where the system is downloaded, synchronized or installed from.\r\n");
+        return;
+    }
+
     AppendBootTimeOptions(Options, sizeof(Options), &OslStartup);
+    Debugger = KdBootDebugger(Options);
+#ifndef OSL_HAS_LIBERNT_DEBUGGER
+    if (Debugger == KdBootLibernt)
+    {
+        FwPrint(L"This image was built without the LiberNT debugger.\r\n");
+        return;
+    }
+#endif
+#ifndef OSL_HAS_WINDBG
+    if (Debugger == KdBootWinDbgSerial || Debugger == KdBootWinDbgNet)
+    {
+        FwPrint(L"This image was built without WinDbg target support.\r\n");
+        return;
+    }
+#endif
+    if (Debugger == KdBootInvalid)
+    {
+        FwPrint(L"Select DEBUGGER=LIBERNT or DEBUGGER=WINDBG with one DEBUGPORT=COMn or NET.\r\n");
+        return;
+    }
     if (!FwDebugEnabled && OslDebugRequested(Options))
     {
         FwDebugEnable();
@@ -394,7 +472,7 @@ OslMain(VOID)
     if (Length == 0 || SystemRoot[Length - 1] != '\\')
         RtlStringCbCatA(SystemRoot, sizeof(SystemRoot), "\\");
 
-    OslTrace("OS loader: system root %s, options %s", SystemRoot, Options);
+    OslTrace("OS loader: system root %s, options %s", SystemRoot, Debugger == KdBootWinDbgNet ? "(KDNET)" : Options);
 
     if (OslParameters.OsDevice.Ramdisk)
     {
@@ -476,8 +554,13 @@ OslMain(VOID)
                                     OSL_HAL_MODULE,
                                     LoaderHalCode)
                  : NULL;
-    if (Hal && OslHasDebugPort(Options, "NET"))
-        OslLoadNetworkDebugger(LoaderBlock, &OsDevice, Directory);
+    if (Hal && (Debugger == KdBootWinDbgSerial || Debugger == KdBootWinDbgNet))
+    {
+        if (!OslLoadDebugTransport(LoaderBlock, &OsDevice, Directory, Debugger == KdBootWinDbgNet))
+            return;
+    }
+    else if (Hal && OslDebugRequested(Options) && OslHasDebugPort(Options, "NET"))
+        OslLoadDebugTransport(LoaderBlock, &OsDevice, Directory, TRUE);
 
     if (!Hal ||
         (FrameBufferData &&
@@ -532,6 +615,7 @@ OslMain(VOID)
              LoaderBlock->ArcHalDeviceName ? (PCSTR)VaToPa(LoaderBlock->ArcHalDeviceName) : "(none)");
     OslTrace("OS loader: nt path %s, options %s",
              LoaderBlock->NtBootPathName ? (PCSTR)VaToPa(LoaderBlock->NtBootPathName) : "(none)",
+             Debugger == KdBootWinDbgNet ? "(KDNET)" :
              LoaderBlock->LoadOptions ? (PCSTR)VaToPa(LoaderBlock->LoadOptions) : "(none)");
     OslTrace("OS loader: entry %p, loader block %p, arc disks %p, registry %lu bytes at %p",
              Kernel->EntryPoint,

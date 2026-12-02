@@ -220,6 +220,7 @@ extern void func_SystemFileCacheSize(void);
 extern void func_SecureBootFlag(void);
 extern void func_TerminateProcess(void);
 extern void func_TerminateThread(void);
+extern void func_ThreadpoolPriority(void);
 extern void func_TlsFree(void);
 extern void func_ExitedClientId(void);
 extern void func_ExitedProcessImage(void);
@@ -247,6 +248,7 @@ extern void func_WaitForMultipleObjects(void);
 extern void func_WakeIdleProcessor(void);
 extern void func_WerRegisterFile(void);
 extern void func_WerRegistration(void);
+extern void func_WerCrashPrompt(void);
 extern void func_WerCrashReport(void);
 extern void func_WerHangReport(void);
 extern void func_WerReport(void);
@@ -480,6 +482,7 @@ const struct test winetest_testlist[] =
     { "SecureBootFlag",              func_SecureBootFlag },
     { "TerminateProcess",            func_TerminateProcess },
     { "TerminateThread",             func_TerminateThread },
+    { "ThreadpoolPriority",          func_ThreadpoolPriority },
     { "TlsFree",                     func_TlsFree },
     { "ExitedClientId",              func_ExitedClientId },
     { "ExitedProcessImage",          func_ExitedProcessImage },
@@ -507,6 +510,7 @@ const struct test winetest_testlist[] =
     { "WakeIdleProcessor",           func_WakeIdleProcessor },
     { "WerRegisterFile",             func_WerRegisterFile },
     { "WerRegistration",             func_WerRegistration },
+    { "WerCrashPrompt",              func_WerCrashPrompt },
     { "WerCrashReport",              func_WerCrashReport },
     { "WerHangReport",               func_WerHangReport },
     { "WerReport",                   func_WerReport },

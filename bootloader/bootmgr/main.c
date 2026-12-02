@@ -13,7 +13,7 @@
 #define BM_NAME_CHARS      64
 #define BM_STORE_NAME      L"BCD"
 #define BM_DEFAULT_TITLE   L"Boot Manager"
-#define BM_BOOT_TIMEOUT    30
+#define BM_BOOT_TIMEOUT    3
 #define BM_WINDOWS_TITLE   L"Windows Boot Manager"
 #define BM_LIBERNT_TITLE   L"LiberNT"
 #define BM_LIBERNT_ENTRY   L"{354fa6e5-5e45-49af-91bf-1fd2754e470a}"
@@ -569,6 +569,7 @@ BmStartSelectedApplication(
     PBM_STARTUP EntryStartup = Startup;
     PBM_ENTRY Fallback = NULL;
     BM_STARTUP Undo;
+    PCSTR Name;
     BOOLEAN Cancelled;
     ULONG Starts;
 
@@ -576,6 +577,13 @@ BmStartSelectedApplication(
     {
         FwDebugEnable();
         FwDebugAnnounce("LiberNT Boot Manager", TRUE);
+    }
+
+    if (FwDebugEnabled && Startup->Profile != 0)
+    {
+        Name = BmStartupName(Startup->Profile);
+        ASSERT(Name != NULL);
+        DbgPrint("Boot manager: starting %ls with %s\n", Entry->Description, Name);
     }
 
     if (BmIsUpdateEntry(Entry))
@@ -840,6 +848,11 @@ BmRunTextMenu(
         {
             case BmUiActionEditOptions:
                 EditRequested = FALSE;
+                if (BmSelected >= BmStoreCount)
+                {
+                    BmUiShutdown();
+                    continue;
+                }
                 EditedEntry = BmEntries[BmSelected];
                 if (!BmEditBootOptions(FALSE, &EditedEntry, EditedOptions))
                 {
@@ -906,14 +919,11 @@ BmGetTimeout(VOID)
     if (!BmStore)
         return BM_BOOT_TIMEOUT;
 
-    if (!BcdOpenObject(BCD_ID_BOOTMGR, &BootMgr))
+    if (!BcdOpenObject(BCD_ID_BOOTMGR, &BootMgr) ||
+        !BcdGetInteger(&BootMgr, BcdBootMgrInteger_Timeout, &Seconds))
+    {
         return -1;
-
-    if (FwIsVirtualMachine() && BcdGetInteger(&BootMgr, BcdBootMgrInteger_VirtTimeout, &Seconds))
-        return (LONG)min(Seconds, (ULONGLONG)MAXLONG);
-
-    if (!BcdGetInteger(&BootMgr, BcdBootMgrInteger_Timeout, &Seconds))
-        return -1;
+    }
 
     return (LONG)min(Seconds, (ULONGLONG)MAXLONG);
 }

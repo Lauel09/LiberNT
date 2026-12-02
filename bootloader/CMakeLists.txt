@@ -9,6 +9,14 @@ if(ARCH STREQUAL "i386" AND (SARCH STREQUAL "pc98" OR SARCH STREQUAL "xbox"))
     return()
 endif()
 
+if(KDBG AND NOT _WINKD_)
+    set_property(SOURCE winload/main.c APPEND PROPERTY COMPILE_DEFINITIONS OSL_HAS_LIBERNT_DEBUGGER)
+endif()
+if((ARCH STREQUAL "amd64" OR ARCH STREQUAL "i386" OR ARCH STREQUAL "arm64") AND
+   NOT KD_DEBUGGER STREQUAL "NONE")
+    set_property(SOURCE winload/main.c APPEND PROPERTY COMPILE_DEFINITIONS OSL_HAS_WINDBG)
+endif()
+
 include_directories(BEFORE include)
 include_directories(
     ${REACTOS_SOURCE_DIR}/ntos/include
@@ -84,7 +92,6 @@ function(bootloader_efi_application _target _entry)
 endfunction()
 
 list(APPEND BOOTLIB_COMMON_SOURCE
-    arch/hypervisor.c
     lib/bcd.c
     lib/cdfs.c
     lib/disk.c
@@ -95,7 +102,6 @@ list(APPEND BOOTLIB_COMMON_SOURCE
     lib/libsupp.c
     lib/ntfs.c
     lib/sha256.c
-    lib/smbios.c
     winload/options.c)
 list(APPEND BOOTLIB_SOURCE ${BOOTLIB_COMMON_SOURCE})
 
