@@ -139,6 +139,40 @@ PortMessageLockCount(
     return DeviceExtension->MessageInfo->MessageCount;
 }
 
+/* The message of the redirection range that interrupts the processor starting the request */
+static
+ULONG
+PortStartIoMessage(
+    PFDO_DEVICE_EXTENSION DeviceExtension,
+    PPROCESSOR_NUMBER ProcessorNumber,
+    ULONG ProcessorIndex)
+{
+    PIO_INTERRUPT_MESSAGE_INFO Info = DeviceExtension->MessageInfo;
+    ULONG First = DeviceExtension->PerfFirstMessage;
+    ULONG Last = DeviceExtension->PerfLastMessage;
+    ULONG Message;
+
+    if (!DeviceExtension->PerfConfigured || !(DeviceExtension->PerfFlags & STOR_PERF_INTERRUPT_MESSAGE_RANGES) ||
+        Info == NULL || First > Last || First >= Info->MessageCount)
+    {
+        return 0;
+    }
+    if (Last >= Info->MessageCount)
+        Last = Info->MessageCount - 1;
+
+    if (ProcessorNumber->Group == 0 && ProcessorNumber->Number < sizeof(KAFFINITY) * 8)
+    {
+        for (Message = First; Message <= Last; Message++)
+        {
+            if (Info->MessageInfo[Message].TargetProcessorSet & ((KAFFINITY)1 << ProcessorNumber->Number))
+                return Message;
+        }
+    }
+
+    /* TODO: message targets past processor group 0; those processors take a message of the range in turn */
+    return First + ProcessorIndex % (Last - First + 1);
+}
+
 static
 KIRQL
 PortAcquireMessageLocks(
@@ -146,12 +180,18 @@ PortAcquireMessageLocks(
     ULONG Count)
 {
     PIO_INTERRUPT_MESSAGE_INFO Info = DeviceExtension->MessageInfo;
+    PULONG Order = DeviceExtension->MessageLockOrder;
     KIRQL OldIrql;
     ULONG Index;
 
-    OldIrql = KeAcquireInterruptSpinLock(Info->MessageInfo[0].InterruptObject);
+    ASSERT(Order != NULL);
+    ASSERT(Count != 0 && Count <= Info->MessageCount);
+    OldIrql = KeAcquireInterruptSpinLock(Info->MessageInfo[Order[0]].InterruptObject);
     for (Index = 1; Index < Count; Index++)
-        KeAcquireInterruptSpinLock(Info->MessageInfo[Index].InterruptObject);
+    {
+        ASSERT(Info->MessageInfo[Order[Index]].Irql >= Info->MessageInfo[Order[Index - 1]].Irql);
+        KeAcquireInterruptSpinLock(Info->MessageInfo[Order[Index]].InterruptObject);
+    }
     return OldIrql;
 }
 
@@ -163,11 +203,15 @@ PortReleaseMessageLocks(
     KIRQL OldIrql)
 {
     PIO_INTERRUPT_MESSAGE_INFO Info = DeviceExtension->MessageInfo;
+    PULONG Order = DeviceExtension->MessageLockOrder;
     ULONG Index;
 
+    ASSERT(Order != NULL);
+    ASSERT(Count != 0 && Count <= Info->MessageCount);
     for (Index = Count - 1; Index > 0; Index--)
-        KeReleaseInterruptSpinLock(Info->MessageInfo[Index].InterruptObject, Info->UnifiedIrql);
-    KeReleaseInterruptSpinLock(Info->MessageInfo[0].InterruptObject, OldIrql);
+        KeReleaseInterruptSpinLock(Info->MessageInfo[Order[Index]].InterruptObject,
+                                   (KIRQL)Info->MessageInfo[Order[Index - 1]].Irql);
+    KeReleaseInterruptSpinLock(Info->MessageInfo[Order[0]].InterruptObject, OldIrql);
 }
 
 C_ASSERT(RTL_FIELD_SIZE(STOR_LOCK_HANDLE, Context) == sizeof(KLOCK_QUEUE_HANDLE));
@@ -1044,6 +1088,38 @@ PortQueryAdapterProperty(
 
 static
 NTSTATUS
+PortProcessServiceIrp(
+    _In_ PFDO_DEVICE_EXTENSION DeviceExtension,
+    _In_ PIRP Irp)
+{
+    PHW_INITIALIZATION_DATA InitData = DeviceExtension->Miniport.InitData;
+    NTSTATUS Status;
+
+    ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+    ASSERT(DeviceExtension->ExtensionType == FdoExtension);
+
+    if (!DeviceExtension->Miniport.PortConfig.VirtualDevice ||
+        InitData == NULL ||
+        InitData->HwProcessServiceRequest == NULL ||
+        DeviceExtension->Miniport.MiniportExtension == NULL ||
+        DeviceExtension->PnpState != dsStarted)
+    {
+        Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        Irp->IoStatus.Status = Status;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return Status;
+    }
+
+    IoMarkIrpPending(Irp);
+    InterlockedIncrement(&DeviceExtension->ServiceIrpCount);
+    InitData->HwProcessServiceRequest(&DeviceExtension->Miniport.MiniportExtension->HwDeviceExtension, Irp);
+    return STATUS_PENDING;
+}
+
+
+static
+NTSTATUS
 NTAPI
 PortDispatchDeviceControl(
     IN PDEVICE_OBJECT DeviceObject,
@@ -1067,6 +1143,9 @@ PortDispatchDeviceControl(
            DeviceObject, Irp, IoControlCode, ExtensionType);
 
     Irp->IoStatus.Information = 0;
+
+    if ((IoControlCode == IOCTL_MINIPORT_PROCESS_SERVICE_IRP) && (ExtensionType == FdoExtension))
+        return PortProcessServiceIrp(DeviceObject->DeviceExtension, Irp);
 
     switch (IoControlCode)
     {
@@ -1842,6 +1921,24 @@ StorPortExtendedFunction(
     va_start(Args, HwDeviceExtension);
     switch (FunctionCode)
     {
+        case ExtFunctionCompleteServiceIrp:
+        {
+            PIRP Irp = va_arg(Args, PIRP);
+            PFDO_DEVICE_EXTENSION DeviceExtension = PortMiniportFdo(HwDeviceExtension);
+
+            if ((DeviceExtension == NULL) || (Irp == NULL))
+            {
+                Status = STOR_STATUS_INVALID_PARAMETER;
+                break;
+            }
+
+            ASSERT(DeviceExtension->ServiceIrpCount > 0);
+            InterlockedDecrement(&DeviceExtension->ServiceIrpCount);
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            Status = STOR_STATUS_SUCCESS;
+            break;
+        }
+
         case ExtFunctionGetDeviceObjects:
         {
             PVOID *AdapterDeviceObject = va_arg(Args, PVOID *);
@@ -2023,6 +2120,8 @@ StorPortExtendedFunction(
 
             DeviceExtension->PerfFlags = PerfConfig->Flags;
             DeviceExtension->PerfConcurrentChannels = (PerfConfig->Flags & STOR_PERF_CONCURRENT_CHANNELS) ? PerfConfig->ConcurrentChannels : 0;
+            DeviceExtension->PerfFirstMessage = PerfConfig->FirstRedirectionMessageNumber;
+            DeviceExtension->PerfLastMessage = PerfConfig->LastRedirectionMessageNumber;
             DeviceExtension->PerfConfigured = TRUE;
             DPRINT1("StorPort: performance options 0x%08lx, %lu channels\n", DeviceExtension->PerfFlags, DeviceExtension->PerfConcurrentChannels);
             Status = STOR_STATUS_SUCCESS;
@@ -2049,7 +2148,7 @@ StorPortExtendedFunction(
             MiniportExtension = CONTAINING_RECORD(HwDeviceExtension, MINIPORT_DEVICE_EXTENSION, HwDeviceExtension);
             DeviceExtension = MiniportExtension->Miniport->DeviceExtension;
             ProcessorIndex = KeGetCurrentProcessorNumberEx(&ProcessorNumber);
-            Parameters->MessageNumber = 0;
+            Parameters->MessageNumber = PortStartIoMessage(DeviceExtension, &ProcessorNumber, ProcessorIndex);
             Parameters->ChannelNumber = (DeviceExtension->PerfConfigured && DeviceExtension->PerfConcurrentChannels) ? ProcessorIndex % DeviceExtension->PerfConcurrentChannels : 0;
             if (Parameters->Version >= 2 && Parameters->Size >= sizeof(*ParametersV2))
             {

@@ -929,8 +929,17 @@ static UINT SHELL_FindExecutableByVerb(LPCWSTR lpVerb, LPWSTR key, LPWSTR classn
     wcscat(classname, verb);
     wcscat(classname, L"\\command");
 
-    if (SHGetValueW(HKEY_CLASSES_ROOT, classname, NULL, NULL, command,
-                    (DWORD *)&commandlen) == ERROR_SUCCESS)
+    LONG Result = SHGetValueW(HKEY_CLASSES_ROOT, classname, NULL, NULL, command, (DWORD *)&commandlen);
+
+    /* A verb carried out by its DelegateExecute object needs no command line */
+    if (Result != ERROR_SUCCESS &&
+        SHGetValueW(HKEY_CLASSES_ROOT, classname, L"DelegateExecute", NULL, NULL, NULL) == ERROR_SUCCESS)
+    {
+        commandlen = 0;
+        Result = ERROR_SUCCESS;
+    }
+
+    if (Result == ERROR_SUCCESS)
     {
         commandlen /= sizeof(WCHAR);
         if (key) wcscpy(key, classname);
